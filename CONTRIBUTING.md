@@ -4,7 +4,7 @@ Gracias por contribuir a `proxmox-cicd-deploy-skill`.
 
 ## Scope
 
-Este repositorio publica la skill `proxmox-cicd-deploy-skill` para uso comunitario en Codex.
+Este repositorio publica la skill `proxmox-cicd-deploy-skill` para uso comunitario en Codex y Claude Code.
 
 ## Repo Structure
 
@@ -17,7 +17,7 @@ Este repositorio publica la skill `proxmox-cicd-deploy-skill` para uso comunitar
 ## Contribution Rules
 
 - No incluir secretos ni datos privados.
-- Evitar hardcodes de entornos reales; usar placeholders (`CT_ID`, `APP_DIR`, `EXPECTED_NODE`, `SERVICE_NAME`, `HEALTH_URL`, etc.).
+- Evitar hardcodes de entornos reales; usar placeholders (`CT_ID`, `APP_DIR`, `SERVICE_NAME`, `HEALTH_URL`, etc.).
 - Mantener ejemplos reproducibles y orientados a buenas prácticas.
 - Mantener cambios enfocados y pequeños por PR.
 

@@ -1,6 +1,6 @@
 # proxmox-cicd-deploy-skill
 
-Public Codex skill for designing, debugging, and hardening CI/CD deploy pipelines to Proxmox hosts and LXC containers.
+Public skill (Codex and Claude Code) for designing, debugging, and hardening CI/CD deploy pipelines to Proxmox hosts and LXC containers.
 
 Skill name: `proxmox-cicd-deploy-skill`
 
@@ -23,7 +23,7 @@ Use this skill when:
 
 ## Compatibility matrix
 
-| Component | Tested/Expected |
+| Component | Expected (not covered by automated tests) |
 | --- | --- |
 | Proxmox VE host | 8.x (single node and cluster) |
 | CI runner | GitHub Actions hosted Linux runner |
@@ -33,7 +33,16 @@ Use this skill when:
 
 ## Installation
 
-Clone or copy this folder into your Codex skills path.
+Clone or copy this folder into your Codex or Claude Code skills path.
+
+### Claude Code: `~/.claude/skills`
+
+```bash
+mkdir -p ~/.claude/skills
+cp -R proxmox-cicd-deploy-skill ~/.claude/skills/proxmox-cicd-deploy-skill
+```
+
+For a single project, use `.claude/skills/proxmox-cicd-deploy-skill` inside that repository instead.
 
 ### Option A: `~/.codex/skills`
 
@@ -60,12 +69,14 @@ Use $proxmox-cicd-deploy-skill to debug this failing GitHub Actions deploy to Pr
 or:
 
 ```text
-Use $proxmox-cicd-deploy-skill to generate a hardened cluster-safe deploy workflow using CT_ID, APP_DIR, EXPECTED_NODE, SERVICE_NAME, and HEALTH_URL.
+Use $proxmox-cicd-deploy-skill to generate a hardened cluster-safe deploy workflow using CT_ID, APP_DIR, SERVICE_NAME, and HEALTH_URL.
 ```
 
 ## Workflow example
 
 See [examples/github-actions-proxmox-deploy.yml](examples/github-actions-proxmox-deploy.yml) for a starter GitHub Actions deploy job using this skill's recommended stages and placeholders.
+
+Hardening notes for the example: a single node never uses SSH, and node-to-node SSH uses `StrictHostKeyChecking=yes` with the cluster `known_hosts` (`/etc/pve/priv/known_hosts`, no manual setup), `appleboy/ssh-action` is pinned by commit SHA and takes the host `fingerprint` (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the host), `DEPLOY_BRANCH` is a placeholder, and `ROLLBACK_ON_FAIL=1` enables an opt-in rollback to the pre-deploy commit. The script assumes it runs as `root` on the Proxmox node; prefer a dedicated deploy user or a restricted `authorized_keys` entry.
 
 ## Included files
 
