@@ -18,9 +18,9 @@ Use these placeholders consistently in generated workflows and scripts:
 | --- | --- | --- |
 | `CT_ID` | Target LXC container ID in Proxmox | `124` |
 | `APP_DIR` | Absolute app path inside the container | `/opt/myapp` |
-| `EXPECTED_NODE` | Proxmox node expected/reachable for precheck | `pve2` |
 | `SERVICE_NAME` | Systemd service to restart after deploy | `myapp` |
 | `HEALTH_URL` | In-container health endpoint URL | `http://127.0.0.1:8000/health` |
+| `DEPLOY_BRANCH` | Git branch to deploy | `main` |
 
 ## Workflow
 
@@ -47,7 +47,6 @@ Do not patch multiple layers at once unless logs prove coupled failures.
 
 Use fixed stages and logs:
 - `DEBUG HOST`
-- `PRECHECK SSH`
 - `NODE RESOLUTION`
 - `SYNC`
 - `INSTALL`
@@ -62,8 +61,8 @@ Always discover container node from cluster fs:
 - `ls /etc/pve/nodes/*/lxc/<CT_ID>.conf`
 - parse node name from path
 
-If `CT_NODE != CURRENT_NODE`, route `pct exec` through internal node SSH only in batch mode.
-Fail fast if internal SSH trust is not configured.
+If `CT_NODE == CURRENT_NODE` (always the case on a single node), run `pct exec` locally with no SSH.
+Otherwise route it through internal node SSH in batch mode, with `StrictHostKeyChecking=yes` and `UserKnownHostsFile=/etc/pve/priv/known_hosts` (the cluster-maintained file already holds every node key, so there is no manual trust step). Fail fast if the hop fails.
 
 ### 5. Use drone-ssh-safe shell patterns
 
@@ -96,59 +95,65 @@ set -euxo pipefail
 
 CT_ID="<CT_ID>"
 APP_DIR="<APP_DIR>"
-EXPECTED_NODE="<EXPECTED_NODE>"
 SERVICE_NAME="<SERVICE_NAME>"
 HEALTH_URL="<HEALTH_URL>"
+DEPLOY_BRANCH="<DEPLOY_BRANCH>"
+ROLLBACK_ON_FAIL=0   # opt-in: 1 = reset to the pre-deploy commit when INSTALL/RESTART/HEALTH fail
 PCT_EXEC_RETRIES=2
 
 CURRENT_NODE="$(hostname -s)"
 
-if ! ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=no "${EXPECTED_NODE}" hostname >/tmp/precheck-node.out 2>/tmp/precheck-node.err; then
-  echo "ERROR: SSH trust between Proxmox nodes not configured"
-  cat /tmp/precheck-node.err || true
-  exit 1
-fi
-
-CT_CONF_PATH="$(ls /etc/pve/nodes/*/lxc/${CT_ID}.conf 2>/dev/null | head -n1 || true)"
+CT_CONF_PATH="$(compgen -G "/etc/pve/nodes/*/lxc/${CT_ID}.conf" | head -n1 || true)"
 [ -z "${CT_CONF_PATH}" ] && echo "ERROR: CT ${CT_ID} not found" && exit 1
 
 CT_NODE="$(echo "${CT_CONF_PATH}" | sed -E 's#^/etc/pve/nodes/([^/]+)/lxc/[0-9]+\.conf$#\1#')"
 [ -z "${CT_NODE}" ] && echo "ERROR: Cannot parse CT node" && exit 1
 
+if [ "${CT_NODE}" = "${CURRENT_NODE}" ]; then
+  METHOD="local"
+  run_in_ct() { pct exec "${CT_ID}" -- bash -lc "set -euxo pipefail; $1"; }
+else
+  METHOD="ssh_fallback"
+  # Cluster-maintained known_hosts already holds every node key: no manual trust step.
+  run_in_ct() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/pve/priv/known_hosts "${CT_NODE}" "pct exec ${CT_ID} -- bash -lc 'set -euxo pipefail; $1'"; }
+fi
+
 pct_exec() {
   CMD="$1"
-  ATTEMPT=1
 
-  while [ "${ATTEMPT}" -le "${PCT_EXEC_RETRIES}" ]; do
-    RUN_OK=1
-    LOCAL_MATCH=0
-    [ "${CT_NODE}" = "${CURRENT_NODE}" ] && LOCAL_MATCH=1 || true
-
-    if [ "${LOCAL_MATCH}" -eq 1 ]; then
-      echo "pct_exec method=local node=${CURRENT_NODE} attempt=${ATTEMPT}"
-      if pct exec "${CT_ID}" -- bash -lc "set -euxo pipefail; ${CMD}"; then
-        RUN_OK=0
-      fi
-    else
-      echo "pct_exec method=ssh_fallback node=${CT_NODE} attempt=${ATTEMPT}"
-      if ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=no "${CT_NODE}" "pct exec ${CT_ID} -- bash -lc 'set -euxo pipefail; ${CMD}'"; then
-        RUN_OK=0
-      fi
+  for ATTEMPT in $(seq 1 "${PCT_EXEC_RETRIES}"); do
+    echo "pct_exec method=${METHOD} node=${CT_NODE} attempt=${ATTEMPT}"
+    if run_in_ct "${CMD}"; then
+      return 0
     fi
-
-    [ "${RUN_OK}" -eq 0 ] && return 0 || true
     echo "WARN: pct_exec failed on attempt=${ATTEMPT}"
-    ATTEMPT=$((ATTEMPT + 1))
     sleep 2
   done
 
   echo "ERROR: pct_exec failed after ${PCT_EXEC_RETRIES} attempts"
+  return 1
+}
+
+rollback() {
+  if [ "${ROLLBACK_ON_FAIL}" -ne 1 ]; then
+    echo "INFO: rollback disabled (ROLLBACK_ON_FAIL=0)"
+    return 0
+  fi
+  echo "STAGE=ROLLBACK"
+  if ! pct_exec "cd ${APP_DIR} && git reset --hard deploy-prev && source .venv/bin/activate && pip install -r requirements.txt && systemctl restart ${SERVICE_NAME}"; then
+    echo "ERROR: rollback failed"
+  fi
+}
+
+fail_deploy() {
+  echo "ERROR: $1"
+  rollback
   exit 1
 }
 
-pct_exec "git config --global --add safe.directory ${APP_DIR} && cd ${APP_DIR} && git fetch origin main && git reset --hard origin/main"
-pct_exec "cd ${APP_DIR} && source .venv/bin/activate && pip install -r requirements.txt"
-pct_exec "systemctl restart ${SERVICE_NAME}"
+pct_exec "git config --global --add safe.directory ${APP_DIR} && cd ${APP_DIR} && git tag -f deploy-prev HEAD && git fetch origin ${DEPLOY_BRANCH} && git reset --hard origin/${DEPLOY_BRANCH}"
+pct_exec "cd ${APP_DIR} && source .venv/bin/activate && pip install -r requirements.txt" || fail_deploy "INSTALL failed"
+pct_exec "systemctl restart ${SERVICE_NAME}" || fail_deploy "RESTART failed"
 
 HEALTH_OK=0
 for ATTEMPT in 1 2 3 4 5; do
@@ -156,11 +161,22 @@ for ATTEMPT in 1 2 3 4 5; do
     HEALTH_OK=1
     break
   fi
-  sleep 3
+  sleep 5
 done
 
-[ "${HEALTH_OK}" -ne 1 ] && echo "ERROR: health check failed" && exit 1
+if [ "${HEALTH_OK}" -ne 1 ]; then
+  fail_deploy "health check failed"
+fi
 ```
+
+Notes on the baseline:
+- `pct_exec` uses `return 1` (never `exit 1`) so it can sit inside `if`/`||` and let the caller decide; the health loop depends on this to actually retry.
+- The last statement must be an `if ...; fi` (or end with `exit 0`): a trailing `[ ... ] && ... && exit 1` leaves status 1 when the check passes and fails a successful deploy.
+- Single node never uses SSH. On a cluster, the node-to-node hop uses `StrictHostKeyChecking=yes` against `/etc/pve/priv/known_hosts`, which Proxmox maintains with all node keys; no manual setup and the check is never disabled.
+- The script assumes it runs as `root` on the Proxmox node (`pct` and `/etc/pve` need it). Prefer a dedicated deploy user or an `authorized_keys` entry restricted with `command=`/`from=` over the full root key.
+- `${CMD}` is interpolated inside single quotes on the `ssh_fallback` path: commands passed to `pct_exec` must not contain single quotes.
+- `ROLLBACK_ON_FAIL=1` resets the app to the `deploy-prev` tag (created in SYNC) and reinstalls and restarts; it does not undo database migrations.
+- In `appleboy/ssh-action`, set `fingerprint:` and pin the action by commit SHA instead of a moving tag. Get the value on the Proxmox host with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` (the `SHA256:...` part).
 
 ## Troubleshooting quick map
 
